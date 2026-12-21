@@ -10,5 +10,5 @@
 
 Credits:
 
-**Jimbo Tsk**
+**JimboTsk**
 for making music for the launcher
