@@ -11,4 +11,4 @@
 Credits:
 
 **JimboTsk**
-for making music for the launcher
+for making music for the launcher and also helping in designing the launcher
