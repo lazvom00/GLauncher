@@ -98,7 +98,6 @@ details are in data/launcher.log next to main.py.
 """
 from __future__ import annotations
 
-import base64
 import json
 import os
 import re
@@ -134,7 +133,24 @@ def _no_window() -> int:
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW") else 0
 
 
-def _run(cmd, timeout, env_extra=None):
+def _clean_env(extra=None) -> dict:
+    """The environment for a *different* Python started from here. A PyInstaller exe leaves
+    variables behind that point at ITS bundled Python (PYTHONHOME, PYTHONPATH, _MEIPASS2,
+    _PYI_*); another Python that inherits them can fail to even start ("No module named
+    encodings", "python3xx.dll conflicts with this version of Python"), which looks exactly
+    like "no Python installed". So they're dropped when running as an exe."""
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        env = {k: v for k, v in env.items()
+               if not (k.upper() in ("PYTHONHOME", "PYTHONPATH", "_MEIPASS2") or k.upper().startswith("_PYI_"))}
+    env.update(extra or {})
+    return env
+
+
+_probe_notes: list = []   # why each Python that was tried was rejected (written to the log)
+
+
+def _run(cmd, timeout, env_extra=None, input_text=None):
     """Run a helper process and capture its output - for a process with no console.
 
     Everything is redirected explicitly, stdin included: a windowless frozen .exe has
@@ -142,10 +158,12 @@ def _run(cmd, timeout, env_extra=None):
     handle is invalid" before the process even starts. Output is forced to UTF-8 (and
     decoded leniently) so a non-ASCII user name in a path can't break parsing, and no
     console window flashes up."""
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", **(env_extra or {}))
+    env = _clean_env(dict(PYTHONIOENCODING="utf-8", PYTHONUTF8="1", **(env_extra or {})))
+    # Either a script is handed over on stdin (input_text) or stdin is explicitly empty.
+    stdin = {"input": input_text} if input_text is not None else {"stdin": subprocess.DEVNULL}
     return subprocess.run(
-        cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=timeout, creationflags=_no_window(), env=env,
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, creationflags=_no_window(), env=env, **stdin,
     )
 
 
@@ -164,9 +182,13 @@ def _probe_python(command: str):
     code = "import sys; print(sys.executable); sys.exit(0 if sys.version_info >= (3, 10) else 3)"
     try:
         proc = _run([command, *(["-3"] if is_py_launcher else []), "-c", code], timeout=30)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as e:
+        _probe_notes.append(f"{command}: could not be started ({type(e).__name__}: {e})")
         return None
     if proc.returncode != 0:
+        detail = ((proc.stderr or "").strip().splitlines() or [""])[-1][:200]
+        why = "is older than Python 3.10" if proc.returncode == 3 else f"exited with code {proc.returncode} {detail}".strip()
+        _probe_notes.append(f"{command}: {why}")
         return None
     lines = (proc.stdout or "").strip().splitlines()
     reported = lines[-1].strip() if lines else ""
@@ -181,6 +203,92 @@ def _probe_python(command: str):
 def _verify_python(command: str) -> str | None:
     probe = _probe_python(command)
     return probe[0] if probe else None
+
+
+def _windows_registered_pythons() -> list:
+    """python.exe of every Python registered the standard way (PEP 514), i.e. every
+    python.org / most installer-based Pythons, whether or not they're on PATH."""
+    found = []
+    try:
+        import winreg
+    except ImportError:
+        return found
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (0, getattr(winreg, "KEY_WOW64_64KEY", 0), getattr(winreg, "KEY_WOW64_32KEY", 0)):
+            try:
+                core = winreg.OpenKey(hive, r"SOFTWARE\Python\PythonCore", 0, winreg.KEY_READ | view)
+            except OSError:
+                continue
+            with core:
+                index = 0
+                while True:
+                    try:
+                        version = winreg.EnumKey(core, index)
+                    except OSError:
+                        break
+                    index += 1
+                    try:
+                        with winreg.OpenKey(core, version + r"\InstallPath") as key:
+                            try:
+                                exe = winreg.QueryValueEx(key, "ExecutablePath")[0]
+                            except OSError:
+                                exe = os.path.join(winreg.QueryValueEx(key, "")[0], "python.exe")
+                    except OSError:
+                        continue
+                    if exe and os.path.isfile(exe):
+                        found.append(exe)
+    return found
+
+
+def _version_dir_key(path: str):
+    """Sort key putting Python3.13 before Python3.9 (newest first)."""
+    return tuple(-int(n) for n in re.findall(r"\d+", os.path.basename(os.path.dirname(path)))) or (0,)
+
+
+def _extra_python_commands() -> list:
+    """Places a Python is commonly installed but that are not on PATH (and have no `py`
+    launcher): the registry, the usual install folders, conda. Only a starting list -
+    every entry is run and checked before it's used."""
+    import glob
+
+    commands = []
+    if os.name == "nt":
+        commands += _windows_registered_pythons()
+        env = os.environ.get
+        roots = [
+            os.path.join(env("LOCALAPPDATA", ""), "Programs", "Python"),
+            os.path.join(env("ProgramFiles", r"C:\Program Files"), "Python*"),
+            os.path.join(env("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Python*"),
+            os.path.join(env("SystemDrive", "C:") + os.sep, "Python*"),
+        ]
+        for root in roots:
+            pattern = root if "*" in root else os.path.join(root, "Python*")
+            hits = glob.glob(os.path.join(pattern, "python.exe"))
+            commands += sorted(hits, key=_version_dir_key)
+        home = env("USERPROFILE", "")
+        for conda in ("anaconda3", "miniconda3", "Anaconda3", "Miniconda3"):
+            commands += [os.path.join(home, conda, "python.exe"), os.path.join(env("ProgramData", r"C:\ProgramData"), conda, "python.exe")]
+    else:
+        commands += ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+    return [c for c in commands if c and os.path.isfile(c)]
+
+
+def _explicit_python(*search_dirs: str) -> list:
+    """A Python the person chose on purpose: the GLAUNCHER_PYTHON environment variable, or
+    a data/python.txt (or python.txt) next to the app holding the full path to python.exe."""
+    chosen = []
+    if os.environ.get("GLAUNCHER_PYTHON"):
+        chosen.append(os.environ["GLAUNCHER_PYTHON"].strip().strip('"'))
+    for d in search_dirs:
+        for name in (os.path.join("data", "python.txt"), "python.txt"):
+            try:
+                with open(os.path.join(d, name), encoding="utf-8-sig") as f:
+                    line = f.readline().strip().strip('"')
+            except OSError:
+                continue
+            if line:
+                chosen.append(line)
+    return [c for c in chosen if os.path.isfile(c)]
 
 
 def _python_candidates(which=None, probe=None) -> list:
@@ -199,6 +307,8 @@ def _python_candidates(which=None, probe=None) -> list:
         found = which(name)
         if found:
             commands.append(found)
+    if probe is _probe_python:
+        commands += _extra_python_commands()   # real run only: Pythons that aren't on PATH
     seen, found_pythons = set(), []
     for command in commands:
         result = probe(command)
@@ -224,6 +334,12 @@ def _find_python(*search_dirs: str, pins: dict = None) -> str | None:
         for c in candidates:
             if os.path.isfile(c):
                 return c
+
+    # A Python the person pointed us at on purpose wins over guessing.
+    for chosen in _explicit_python(*search_dirs):
+        verified = _verify_python(chosen)
+        if verified:
+            return verified
 
     # No embedded Python is needed: a normal Python install works just as well.
     found = _python_candidates()
@@ -354,11 +470,10 @@ out["__venv__"] = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
 print("GLAUNCHER-LIBCHECK:" + json.dumps(out))
 """
 
-# The script and the list of libraries travel in environment variables, and the command
-# line is a short single line with no double quotes in it: a multi-line script full of
-# quotes on a Windows command line is exactly the kind of thing that gets mangled.
-_CHECK_LAUNCH = "import base64,os;exec(base64.b64decode(os.environ['GLAUNCHER_CHECK']))"
-
+# The check script is handed to the other Python on stdin (`python -`), and only the plain
+# list of libraries travels in an environment variable. (It used to be an encoded blob
+# executed straight from a variable, which is harmless here but looks exactly like what
+# malware does, and security scanners flag it.)
 
 def inspect_libraries(python: str, pins: dict, allowed: dict = None) -> dict:
     """Imports every pinned library in `python` and compares versions.
@@ -371,10 +486,8 @@ def inspect_libraries(python: str, pins: dict, allowed: dict = None) -> dict:
     allowed = ALLOWED_PACKAGES if allowed is None else allowed
     request = [[name, allowed.get(name)] for name in pins]
     try:
-        proc = _run([python, "-c", _CHECK_LAUNCH], timeout=120, env_extra={
-            "GLAUNCHER_CHECK": base64.b64encode(_CHECK_SCRIPT.encode("utf-8")).decode("ascii"),
-            "GLAUNCHER_LIBS": json.dumps(request),
-        })
+        proc = _run([python, "-"], timeout=120, env_extra={"GLAUNCHER_LIBS": json.dumps(request)},
+                    input_text=_CHECK_SCRIPT)
     except (OSError, subprocess.SubprocessError) as e:
         raise RuntimeError(f"Couldn't run Python to check the libraries: {e}") from e
     line = next((l for l in reversed((proc.stdout or "").splitlines()) if l.startswith("GLAUNCHER-LIBCHECK:")), None)
@@ -785,6 +898,32 @@ def _run_hosted(main_py: str, root: str) -> int:
     return code
 
 
+def _bundled_library_versions() -> list:
+    """['minecraft-launcher-lib 8.0', ...] for the libraries this process can import - used by
+    --glauncher-diagnose so you can SEE which versions an exe was built with."""
+    import importlib
+    import importlib.metadata as metadata
+
+    out = []
+    for dist, module in ALLOWED_PACKAGES.items():
+        try:
+            mod = importlib.import_module(module)
+        except BaseException as e:
+            out.append(f"{dist}: NOT AVAILABLE ({type(e).__name__})")
+            continue
+        try:
+            version = metadata.version(dist)
+        except Exception:
+            version = getattr(mod, "__version__", None) or "version unknown"
+        out.append(f"{dist} {version}")
+    try:
+        import minecraft_launcher_lib.mod_loader  # noqa: F401  (only in 8.0+)
+        out.append("minecraft-launcher-lib mod_loader: present (8.0+ - needed for Fabric/Quilt/Forge/NeoForge)")
+    except BaseException:
+        out.append("minecraft-launcher-lib mod_loader: MISSING - this is an older version than 8.0")
+    return out
+
+
 def diagnose_report(base: str, root) -> str:
     """Everything the launcher can see about this machine, as plain text - for working out
     why an exe won't start. Run `GLauncher.exe --glauncher-diagnose` (or
@@ -798,11 +937,13 @@ def diagnose_report(base: str, root) -> str:
         f"embedded python: {'yes' if any(os.path.isdir(os.path.join(d, 'python-embed')) for d in {base, root or base}) else 'no (that is fine)'}",
         "",
     ]
+    problems = []
     if _in_process_requested():
         problems = _bundled_library_problems()
         if not problems:
             lines += [f"run mode:       the app runs INSIDE this exe, on its own bundled Python {sys.version.split()[0]} - no separate Python is needed",
-                      "bundled libraries: " + ", ".join(f"{m} OK" for m in ALLOWED_PACKAGES.values()), ""]
+                      "bundled libraries: " + ", ".join(f"{m} OK" for m in ALLOWED_PACKAGES.values()),
+                      *[f"  {v}" for v in _bundled_library_versions()], ""]
         else:
             lines += ["run mode:       this exe was built WITHOUT the libraries, so it falls back to a Python installed on the machine",
                       "NOT bundled: " + "; ".join(f"{m} ({e})" for m, e in problems),
@@ -863,9 +1004,10 @@ def _launch_app(python: str, main_py: str, root: str) -> int:
     except (OSError, ValueError):
         sink = None
     started = time.monotonic()
+    env = _clean_env()   # drops the PyInstaller variables that point at the exe's own Python
     try:
         proc = subprocess.Popen(
-            [python, main_py, *sys.argv[1:]], cwd=root, creationflags=_no_window(),
+            [python, main_py, *sys.argv[1:]], cwd=root, creationflags=_no_window(), env=env,
             stdin=subprocess.DEVNULL, stdout=sink or subprocess.DEVNULL, stderr=subprocess.STDOUT if sink else subprocess.DEVNULL,
         )
         code = proc.wait()
@@ -919,20 +1061,42 @@ def main() -> int:
     # A frozen exe carries its own Python and the libraries (see the generated manifest at
     # the bottom of this file), so it runs the app itself. Only if this exe turns out to have
     # been built WITHOUT the libraries does it fall back to finding a Python on the machine.
+    problems = []
     if _in_process_requested():
         problems = _bundled_library_problems()
         if not problems:
             return _run_hosted(main_py, root)
         _log(root, "This launcher doesn't contain the libraries the app needs, so it will look for a Python instead. Can't import: "
-             + ", ".join(f"{m} ({e})" for m, e in problems))
+             + ", ".join(f"{m} ({e})" for m, e in problems)
+             + (f"\nTo bundle them: install them into the Python that builds the exe (this exe was built with "
+                f"Python {sys.version_info.major}.{sys.version_info.minor}), e.g.  py -{sys.version_info.major}.{sys.version_info.minor} -m pip install -r requirements.txt"
+                f"  - then rebuild from launcher.py." if getattr(sys, "frozen", False) else ""))
 
     python = _find_python(base, root, pins=load_requirements(root)[0])
+    if not python and _probe_notes:
+        _log(root, "No usable Python was found. What was tried:\n  " + "\n  ".join(_probe_notes[-40:]))
+    if not python and problems and getattr(sys, "frozen", False):
+        missing = ", ".join(sorted({m.split(".")[0] for m, _ in problems}))
+        _show_error(
+            "GLauncher couldn't find a Python that has its libraries, and this exe wasn't built "
+            f"with them ({missing}).\n\n"
+            "Easiest fix: create a file data\\python.txt next to GLauncher.exe containing the full "
+            "path to the python.exe you already use for GLauncher "
+            "(for example C:\\Users\\You\\AppData\\Local\\Programs\\Python\\Python312\\python.exe).\n\n"
+            "Or rebuild the exe after running 'python -m pip install -r requirements.txt' with the "
+            "SAME Python that runs auto-py-to-exe, so the libraries get bundled.\n\n"
+            "Details: data/launcher.log"
+        )
+        return 1
     if not python:
         _show_error(
             "GLauncher couldn't find Python.\n\n"
             "Install Python 3.10 or newer from python.org (an embedded python-embed/ "
             "folder next to GLauncher.exe is optional - a normal Python install is "
             "enough), then start GLauncher again.\n\n"
+            "If you already have Python, tell GLauncher where it is: create a file "
+            "data\\python.txt next to GLauncher.exe containing the full path to python.exe "
+            "(for example C:\\Users\\You\\AppData\\Local\\Programs\\Python\\Python312\\python.exe).\n\n"
             "If Python is already installed, make sure it isn't just the Microsoft Store "
             "shortcut: open Settings > Apps > Advanced app settings > App execution aliases "
             "and turn off the 'python' and 'python3' aliases."
@@ -1027,4 +1191,69 @@ def _bundle_manifest():  # pragma: no cover - never called, see scripts/gen_bund
     import webbrowser
     import webview
     import zipfile
+    # loaded by name at run time (pywebview's GUI backends etc.) - see EXTRA_MODULES
+    try:
+        import webview.platforms.edgechromium
+    except ImportError:
+        pass
+    try:
+        import webview.platforms.winforms
+    except ImportError:
+        pass
+    try:
+        import webview.platforms.mshtml
+    except ImportError:
+        pass
+    try:
+        import webview.platforms.cocoa
+    except ImportError:
+        pass
+    try:
+        import webview.platforms.gtk
+    except ImportError:
+        pass
+    try:
+        import webview.platforms.qt
+    except ImportError:
+        pass
+    try:
+        import clr_loader
+    except ImportError:
+        pass
+    try:
+        import clr
+    except ImportError:
+        pass
+    try:
+        import pythonnet
+    except ImportError:
+        pass
+    try:
+        import proxy_tools
+    except ImportError:
+        pass
+    try:
+        import bottle
+    except ImportError:
+        pass
+    try:
+        import typing_extensions
+    except ImportError:
+        pass
+    try:
+        import certifi
+    except ImportError:
+        pass
+    try:
+        import charset_normalizer
+    except ImportError:
+        pass
+    try:
+        import idna
+    except ImportError:
+        pass
+    try:
+        import urllib3
+    except ImportError:
+        pass
 # ---- END GENERATED BUNDLE MANIFEST ----

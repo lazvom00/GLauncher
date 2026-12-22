@@ -985,6 +985,7 @@ class Api:
             "base_dir": self._im.base_dir,
             "version": (updater.get_local_release() or {}).get("name"),
             "theme": self._settings.theme,
+            "music_pause_unfocused": self._settings.music_pause_unfocused,
         }
 
     # ----------------------------------------------------------------- theme
@@ -1005,6 +1006,27 @@ class Api:
         self._settings.theme = theme
         self._settings.save()
         return {"theme": self._settings.theme}
+
+    # ----------------------------------------------------------------- music
+    def get_music(self):
+        """Saved state of the dock's music button."""
+        return {"volume": self._settings.music_volume, "muted": self._settings.music_muted,
+                "pause_unfocused": self._settings.music_pause_unfocused}
+
+    def set_music(self, volume, muted):
+        """Called when the person moves the volume slider or toggles mute. The values
+        are validated here, not trusted from the page."""
+        from core.settings import clamp_volume
+        self._settings.music_volume = clamp_volume(volume, self._settings.music_volume)
+        self._settings.music_muted = bool(muted)
+        self._settings.save()
+        return {"volume": self._settings.music_volume, "muted": self._settings.music_muted}
+
+    def set_music_pause_unfocused(self, enabled):
+        """The Settings switch: pause the music while the window isn't focused."""
+        self._settings.music_pause_unfocused = bool(enabled)
+        self._settings.save()
+        return {"pause_unfocused": self._settings.music_pause_unfocused}
 
     def complete_onboarding(self, theme):
         """Called once, from the first-run intro screen's "Get Started"

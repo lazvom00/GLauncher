@@ -16,6 +16,14 @@ THEMES = ("aurora", "nebula", "emerald", "crimson", "mono")
 DEFAULT_THEME = "aurora"
 
 
+def clamp_volume(value, default: int = 40) -> int:
+    """Volume as a whole number 0-100; anything that isn't a number gives the default."""
+    try:
+        return max(0, min(100, int(round(float(value)))))
+    except (TypeError, ValueError):
+        return default
+
+
 class Settings:
     """The launcher's local config file (settings.json in the data directory).
     Everything here is a per-machine preference you set yourself - nothing
@@ -35,6 +43,9 @@ class Settings:
         self.azure_client_id = DEFAULT_AZURE_CLIENT_ID
         self.console_minimized = False
         self.theme = DEFAULT_THEME
+        self.music_volume = 50      # 0-100, the dock's music button
+        self.music_muted = False
+        self.music_pause_unfocused = True   # pause the music while the window isn't focused
         # Only a brand-new data directory (no settings.json yet at all) counts
         # as a first run - an existing settings.json with no "onboarded" key
         # means someone updated from a version that predates this feature,
@@ -55,6 +66,9 @@ class Settings:
                 theme = d.get("theme", self.theme)
                 self.theme = theme if theme in THEMES else DEFAULT_THEME
                 self.onboarded = bool(d.get("onboarded", self.onboarded))
+                self.music_volume = clamp_volume(d.get("music_volume", self.music_volume))
+                self.music_muted = bool(d.get("music_muted", self.music_muted))
+                self.music_pause_unfocused = bool(d.get("music_pause_unfocused", self.music_pause_unfocused))
             except Exception:
                 pass
 
@@ -70,6 +84,9 @@ class Settings:
                     "console_minimized": self.console_minimized,
                     "theme": self.theme,
                     "onboarded": self.onboarded,
+                    "music_volume": self.music_volume,
+                    "music_muted": self.music_muted,
+                    "music_pause_unfocused": self.music_pause_unfocused,
                 },
                 f, indent=2,
             )

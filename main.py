@@ -14,6 +14,21 @@ unchanged from before.
 Run with:  python main.py
 """
 import os
+import sys
+
+# --- begin path fix ---------------------------------------------------------
+# If this folder is a PyInstaller "_internal" folder (the exe was built with the app
+# files added as "Additional Files"), it also holds PyInstaller's own copies of Python's
+# modules (_socket.pyd, _ssl.pyd ...), built for the Python that BUILT the exe. Python puts
+# the script's folder first on sys.path, so another Python running this file would load
+# those instead of its own and fail with "Module use of python3xx.dll conflicts with this
+# version of Python". Move the folder to the END of sys.path: the running Python's own
+# modules and installed libraries win, and api/core are still found here.
+_here = os.path.dirname(os.path.abspath(__file__))
+if not getattr(sys, "frozen", False) and os.path.isfile(os.path.join(_here, "base_library.zip")):
+    sys.path[:] = [p for p in sys.path if os.path.normcase(os.path.abspath(p or ".")) != os.path.normcase(_here)]
+    sys.path.append(_here)
+# --- end path fix -----------------------------------------------------------
 
 import webview
 
