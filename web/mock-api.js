@@ -64,7 +64,7 @@ window.pywebview = {
     async search_content(q, type, instanceId, offset = 0) {
       await delay(offset ? 350 : 200); // extra delay on "load more" pages so the loading row is visible in preview
       const base = type === "modpack" ? HITS.slice(0, 3) : HITS;
-      const total = base.length * 6; // simulate a larger result set so infinite scroll has something to do
+      const total = base.length * 14; // simulate a larger result set so infinite scroll has something to do
       const pool = Array.from({ length: total }, (_, i) => {
         const src = base[i % base.length];
         const page = Math.floor(i / base.length);

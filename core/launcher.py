@@ -150,6 +150,40 @@ def _newest_first(versions, key=_numeric_key) -> "list[str]":
     return sorted(unique, key=key, reverse=True)
 
 
+def _loader_key(version: str) -> tuple:
+    """Version ordering for loader builds: 0.30.0 > 0.30.0-beta.8 > 0.20.0-beta.9."""
+    base, _, pre = str(version).partition("-")
+    return (tuple(int(n) for n in re.findall(r"\d+", base)), 0 if pre else 1, tuple(int(n) for n in re.findall(r"\d+", pre)))
+
+
+# The first ASM release that can read the class files of each Java version. Fabric and Quilt
+# loaders bundle ASM, and a loader whose ASM is older than the game's Java crashes at start-up
+# with "Unsupported class file major version" (Minecraft 26.x = Java 25 needs ASM 9.8+).
+_ASM_FOR_JAVA = {21: (9, 5), 22: (9, 6), 23: (9, 7), 24: (9, 7, 1), 25: (9, 8), 26: (9, 9)}
+_MOJANG_MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+
+
+class NoCompatibleLoader(RuntimeError):
+    """No build of a mod loader can run this Minecraft version (yet)."""
+
+
+def _required_java_major(minecraft_version: str) -> Optional[int]:
+    """The Java version Mojang says this Minecraft version needs (None if unknown/old)."""
+    try:
+        for entry in _http_json(_MOJANG_MANIFEST).get("versions", []):
+            if entry.get("id") == minecraft_version:
+                return int(_http_json(entry["url"]).get("javaVersion", {}).get("majorVersion") or 8)
+    except Exception:
+        return None   # can't tell: don't hide anything because of a network hiccup
+    return None
+
+
+def _asm_needed(java_major: Optional[int]) -> Optional[tuple]:
+    if not java_major or java_major < 21:
+        return None
+    return _ASM_FOR_JAVA.get(java_major, _ASM_FOR_JAVA[max(_ASM_FOR_JAVA)])
+
+
 class _FabricQuiltMixin:
     """Per-Minecraft-version loader lists + a timeout-guarded installer lookup."""
     _meta: str = ""
@@ -165,18 +199,61 @@ class _FabricQuiltMixin:
                 out.append(version)
         return out  # the meta API already lists newest first
 
+    def _asm_version(self, minecraft_version: str, loader_version: str) -> Optional[tuple]:
+        """ASM version a loader build ships, read from its published profile (None if unknown)."""
+        profile = _http_json(f"{self._meta}/loader/{quote(minecraft_version, safe='')}/{quote(loader_version, safe='')}/profile/json")
+        for lib in (profile.get("libraries") or []) if isinstance(profile, dict) else []:
+            m = re.fullmatch(r"org\.ow2\.asm:asm:(\d+(?:\.\d+)*)", str(lib.get("name", "")))
+            if m:
+                return tuple(int(n) for n in m.group(1).split("."))
+        return None
+
+    def _can_run(self, minecraft_version: str, loader_version: str, need: tuple) -> bool:
+        try:
+            asm = self._asm_version(minecraft_version, loader_version)
+        except Exception:
+            return True   # unknown (offline blip, odd profile): don't hide it
+        return asm is None or asm >= need
+
+    def _only_compatible(self, minecraft_version: str, versions: "list[str]") -> "list[str]":
+        """Drop loader builds too old to run this Minecraft version. Newer builds never lose
+        support, so the cut-off is found by bisecting the newest-first list (a handful of
+        small requests) instead of checking every build."""
+        java = _required_java_major(minecraft_version)
+        need = _asm_needed(java)
+        if need is None or not versions:
+            return versions
+        if not self._can_run(minecraft_version, versions[0], need):
+            raise NoCompatibleLoader(
+                f"No {self.get_name()} build can run Minecraft {minecraft_version} yet "
+                f"(it needs Java {java}, and every {self.get_name()} release still bundles an older ASM). "
+                f"Try Fabric, or a different Minecraft version.")
+        lo, hi = 0, len(versions) - 1          # versions[lo] is known to work
+        if self._can_run(minecraft_version, versions[hi], need):
+            return versions
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if self._can_run(minecraft_version, versions[mid], need):
+                lo = mid
+            else:
+                hi = mid
+        return versions[: lo + 1]
+
     def get_loader_versions(self, minecraft_version: str, stable_only: bool) -> "list[str]":
         entries = _http_json(f"{self._meta}/loader/{quote(str(minecraft_version), safe='')}")
-        out = []
+        found, stable = [], {}
         for entry in entries:
             info = entry.get("loader", entry) if isinstance(entry, dict) else {}
             version = info.get("version")
             if not version:
                 continue
-            if stable_only and (info.get("stable") is False or _is_prerelease(version)):
-                continue
-            out.append(version)
-        return out  # newest first, as served
+            found.append(version)
+            stable[version] = info.get("stable") is not False and not _is_prerelease(version)
+        versions = _newest_first(found, key=_loader_key)             # never trust the API's order
+        versions = self._only_compatible(str(minecraft_version), versions)   # nor that every build fits
+        if stable_only:
+            versions = [v for v in versions if stable.get(v)] or versions
+        return versions
 
     def get_installer_url(self, minecraft_version: str, loader_version: str) -> str:
         v = _maven_release(self._installer_maven)
@@ -490,8 +567,17 @@ def install_modpack(
         "setProgress": lambda p: (state.update(progress=p), _fire()),
         "setMax": lambda m: (state.update(max=m), _fire(force=True)),
     }
-    mll.mrpack.install_mrpack(mrpack_path, minecraft_directory, modpack_directory, callback=callback)
-    return mll.mrpack.get_mrpack_launch_version(mrpack_path)
+    # The library would install the pack's mod loader itself, but it runs the loader's installer
+    # with no Java path (so on a PC without Java on PATH it fails with "[WinError 2]") and with
+    # none of the loader fixes above. So it only fetches the pack's files here, and the game +
+    # loader are installed by install_version(), which uses the Java the launcher downloads.
+    mll.mrpack.install_mrpack(
+        mrpack_path, minecraft_directory, modpack_directory, callback=callback,
+        mrpack_install_options={"skipDependenciesInstall": True},
+    )
+    loader_id, loader_version = detect_mrpack_loader(mrpack_path)
+    mc_version = mll.mrpack.get_mrpack_information(mrpack_path)["minecraftVersion"]
+    return install_version(minecraft_directory, mc_version, loader_id, loader_version, progress_cb=progress_cb)
 
 
 def build_options(

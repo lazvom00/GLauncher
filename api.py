@@ -215,6 +215,8 @@ class Api:
     @staticmethod
     def _loader_error(e: Exception, what: str) -> dict:
         import requests
+        if isinstance(e, mc.NoCompatibleLoader):
+            return {"error": str(e)}
         if isinstance(e, (requests.ConnectionError, requests.Timeout)):
             return {"error": f"Couldn't reach the {what} version server. Check your internet connection and try again."}
         return {"error": f"Couldn't load {what} versions: {e}"}

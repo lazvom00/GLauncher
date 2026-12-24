@@ -224,13 +224,45 @@ class Sheet {
     this.scrim = el("div", { class: "scrim" });
     root.append(this.scrim, this.sheetEl);
     this.height = 400;
-    this.spring = new Spring({ position: this.height, target: this.height, damping: 1, response: 0.38, onUpdate: (y) => this._render(y) });
+    // "closed" | "open" (opening or open) | "closing". One explicit state, so presses that
+    // arrive mid-animation (open-close-open in a few milliseconds) can't leave it half-way.
+    this._state = "closed";
+    this.sheetEl.style.visibility = "hidden";
+    this._openFrame = null;
+    this.spring = new Spring({
+      position: this.height, target: this.height, damping: 1, response: 0.38,
+      onUpdate: (y) => this._render(y),
+      onSettle: () => { if (this._state === "closing") this._setClosed(); },
+    });
+    // Content can change size AFTER the sheet was opened or closed (the patch notes open with a
+    // short "Loading..." and grow when the text arrives). The "closed" position is derived from
+    // the height, so it must follow the content, or a sheet closed while loading is left
+    // sticking out from the bottom of the window with nothing left to click.
+    if (typeof ResizeObserver === "function") new ResizeObserver(() => this._onResize()).observe(this.sheetEl);
     this.velocityTracker = new VelocityTracker();
     this._dragging = false;
     this._onMove = this._onPointerMove.bind(this);
     this._onUp = this._onPointerUp.bind(this);
     this.grabber.addEventListener("pointerdown", this._onPointerDown.bind(this));
+    // A drag must always end: the pointer can be cancelled, lose its capture, or be released
+    // outside the window, and none of those fire a normal pointerup.
+    this.grabber.addEventListener("pointercancel", this._onUp);
+    this.grabber.addEventListener("lostpointercapture", this._onUp);
+    window.addEventListener("blur", this._onUp);
     this.scrim.addEventListener("pointerdown", () => this.close());
+    window.addEventListener("keydown", (e) => { if (e.key === "Escape" && this._state === "open") this.close(); });
+  }
+  _onResize() {
+    const h = this.sheetEl.offsetHeight;
+    if (!h) return;
+    this.height = h;
+    if (this._state === "closed") this.spring.jumpTo(h + 40);                               // stay fully off-screen
+    else if (this._state === "closing") this.spring.setTarget(h + 40, { velocity: this.spring.velocity });
+  }
+  _setClosed() {
+    this._state = "closed";
+    this.spring.jumpTo(this._dismissTarget());
+    this.sheetEl.style.visibility = "hidden";   // belt and braces: a closed sheet can never show or catch clicks
   }
   _render(y) {
     const clamped = Math.max(0, y);
@@ -240,21 +272,45 @@ class Sheet {
     this.scrim.classList.toggle("visible", openness > 0.02);
   }
   open(buildFn) {
+    this._dropDrag();   // never carry a half-finished drag into a new sheet
+    if (this._openFrame) cancelAnimationFrame(this._openFrame);
     this.footerEl = this.footerEl || el("div", { class: "sheet-footer" });
     if (!this.footerEl.isConnected) this.sheetEl.append(this.footerEl);
     this.headerEl.replaceChildren();
     this.bodyEl.replaceChildren();
     this.footerEl.replaceChildren();
     buildFn({ header: this.headerEl, body: this.bodyEl, footer: this.footerEl, close: () => this.close() });
-    requestAnimationFrame(() => { this.spring.jumpTo(this._dismissTarget()); this.spring.setTarget(0); });
+    const wasHidden = this._state === "closed";
+    this._state = "open";
+    this.sheetEl.style.visibility = "";
+    this._openFrame = requestAnimationFrame(() => {
+      this._openFrame = null;
+      if (this._state !== "open") return;          // closed again before the first frame
+      if (wasHidden) this.spring.jumpTo(this._dismissTarget());   // slide in from below
+      else this._dismissTarget();                  // already on screen / closing: just re-measure and glide up from where it is
+      this.spring.setTarget(0);
+    });
   }
   _dismissTarget() {
     const measured = this.sheetEl.offsetHeight || this.height || 400;
     this.height = measured;
     return measured + 40;
   }
-  close() { this.spring.setTarget(this._dismissTarget(), { velocity: this.spring.velocity }); }
+  close() {
+    this._dropDrag();
+    if (this._openFrame) { cancelAnimationFrame(this._openFrame); this._openFrame = null; }
+    if (this._state === "closed") return;
+    this._state = "closing";
+    this.spring.setTarget(this._dismissTarget(), { velocity: this.spring.velocity });
+  }
+  _dropDrag() {
+    if (!this._dragging) return;
+    this._dragging = false;
+    window.removeEventListener("pointermove", this._onMove);
+    window.removeEventListener("pointerup", this._onUp);
+  }
   _onPointerDown(e) {
+    if (this._dragging) this._dropDrag();
     this._dragging = true;
     this._startClientY = e.clientY;
     this._startPos = this.spring.position;
@@ -267,18 +323,19 @@ class Sheet {
   }
   _onPointerMove(e) {
     if (!this._dragging) return;
+    // The mouse button was released somewhere we didn't hear about: the drag is over.
+    if (e.pointerType === "mouse" && e.buttons === 0) { this._onPointerUp(); return; }
     const pos = this._startPos + (e.clientY - this._startClientY);
     this.spring.jumpTo(pos);
     this.velocityTracker.push(pos);
   }
   _onPointerUp() {
     if (!this._dragging) return;
-    this._dragging = false;
-    window.removeEventListener("pointermove", this._onMove);
-    window.removeEventListener("pointerup", this._onUp);
+    this._dropDrag();
     const v = this.velocityTracker.velocity();
     const projected = this.spring.position + project(v);
     const shouldClose = projected > this.height * 0.35 || v > 700;
+    this._state = shouldClose ? "closing" : "open";
     this.spring.setTarget(shouldClose ? this._dismissTarget() : 0, { velocity: v });
   }
 }
@@ -872,6 +929,46 @@ let contentLoadingMore = false;
 let contentSentinel = null;
 let contentLoadingRow = null;
 let contentObserver = null;
+let contentLoadFailed = false;
+
+/* An IntersectionObserver only reports CHANGES. On a big screen the sentinel is still inside
+   the loading margin after a page has been added, so it never fires again and loading just
+   stops (until you scroll far enough for it to leave and re-enter the margin). So the
+   decision "is the end of the list close?" is also made by plain geometry, after every page
+   lands, on every scroll, and whenever the window changes size. */
+function nearContentEnd() {
+  if (!contentSentinel || !contentSentinel.isConnected || !contentPage.classList.contains("active")) return false;
+  const root = contentPage.getBoundingClientRect();
+  if (!root.height) return false;
+  return contentSentinel.getBoundingClientRect().top - root.bottom < 700;
+}
+function checkContentFill() {
+  if (contentHasMore && !contentLoadingMore && !contentLoadFailed && nearContentEnd()) loadMoreContent();
+}
+function setContentLoadingRow(mode) {
+  if (!contentLoadingRow) return;
+  if (mode === "idle") { contentLoadingRow.style.display = "none"; return; }
+  contentLoadingRow.style.display = "";
+  if (mode === "loading") { contentLoadingRow.replaceChildren(document.createTextNode("Loading more…")); return; }
+  const retry = el("button", { class: "btn btn-ghost", "data-testid": "content-retry-btn" }, "Couldn't load more results - Retry");
+  retry.addEventListener("click", () => { contentLoadFailed = false; loadMoreContent(); });
+  contentLoadingRow.replaceChildren(retry);
+}
+function rearmContentObserver() {
+  if (!contentObserver || !contentSentinel || !contentSentinel.isConnected || !contentHasMore) return;
+  contentObserver.unobserve(contentSentinel);   // observing again makes it report the CURRENT state
+  contentObserver.observe(contentSentinel);
+  checkContentFill();
+}
+let contentFillQueued = false;
+function queueContentFillCheck() {
+  if (contentFillQueued) return;
+  contentFillQueued = true;
+  requestAnimationFrame(() => { contentFillQueued = false; checkContentFill(); });
+}
+contentPage.addEventListener("scroll", queueContentFillCheck, { passive: true });
+window.addEventListener("resize", queueContentFillCheck);
+if (typeof ResizeObserver === "function") new ResizeObserver(queueContentFillCheck).observe(contentPage);
 
 function ensureContentObserver() {
   if (contentObserver) return;
@@ -879,6 +976,12 @@ function ensureContentObserver() {
     (entries) => { if (entries.some((e) => e.isIntersecting)) loadMoreContent(); },
     { root: contentPage, rootMargin: "600px 0px" }
   );
+}
+
+function moreResultsAvailable(result, hits, offsetAfter) {
+  if (!hits.length) return false;
+  if (typeof result?.total_hits === "number" && result.total_hits > 0) return offsetAfter < result.total_hits;
+  return hits.length >= CONTENT_PAGE_SIZE;
 }
 
 async function searchContent() {
@@ -889,6 +992,7 @@ async function searchContent() {
   contentOffset = 0;
   contentHasMore = true;
   contentLoadingMore = false;
+  contentLoadFailed = false;
   if (contentObserver) contentObserver.disconnect();
   contentResults.replaceChildren(el("div", { class: "empty-state" }, "Searching…"));
   resultCardsByProjectId.clear();
@@ -904,36 +1008,41 @@ async function searchContent() {
   const hits = result?.hits || [];
   if (!hits.length) { contentHasMore = false; contentResults.append(el("div", { class: "empty-state" }, "No results.")); return; }
   contentOffset = hits.length;
-  contentHasMore = hits.length >= CONTENT_PAGE_SIZE;
+  contentHasMore = moreResultsAvailable(result, hits, contentOffset);
 
   contentSentinel = el("div", { class: "content-sentinel" });
   contentLoadingRow = el("div", { class: "empty-state content-loading-more", style: { display: "none" } }, "Loading more…");
   contentResults.append(contentSentinel, contentLoadingRow);
 
   await appendHitsChunked(hits, searchId);
+  if (searchId !== contentSearchId) return;
   startContentPolling();
 
   ensureContentObserver();
   contentObserver.observe(contentSentinel);
+  queueContentFillCheck();
 }
 
 async function loadMoreContent() {
-  if (contentLoadingMore || !contentHasMore) return;
+  if (contentLoadingMore || !contentHasMore || contentLoadFailed) return;
   const searchId = contentSearchId;
   contentLoadingMore = true;
-  contentLoadingRow.style.display = "";
+  setContentLoadingRow("loading");
   try {
     const result = await api("search_content", contentQuery, contentType, state.activeId, contentOffset);
     if (searchId !== contentSearchId) return; // superseded by a newer search
-    if (result?.error) { contentHasMore = false; return; }
+    if (result?.error) { contentLoadFailed = true; setContentLoadingRow("failed"); return; }   // a hiccup must not end the list for good
     const hits = result?.hits || [];
-    contentHasMore = hits.length >= CONTENT_PAGE_SIZE;
     contentOffset += hits.length;
+    contentHasMore = moreResultsAvailable(result, hits, contentOffset);
     await appendHitsChunked(hits, searchId);
   } finally {
-    if (searchId === contentSearchId) contentLoadingRow.style.display = "none";
     contentLoadingMore = false;
-    if (!contentHasMore && contentObserver) contentObserver.disconnect();
+    if (searchId === contentSearchId) {
+      if (!contentLoadFailed) setContentLoadingRow("idle");
+      if (!contentHasMore && contentObserver) contentObserver.disconnect();
+      else requestAnimationFrame(rearmContentObserver);   // is the end STILL close (big screen)? then keep going
+    }
   }
 }
 
