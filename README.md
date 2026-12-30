@@ -22,7 +22,7 @@ for making music for the launcher and also helping in designing the launcher
 
 Progress
 
-99%[|||||| ]
+95%[|||||| ]
 Backens Rust Rewrite
 59%[|||| ]
 Full Rust Rewrite
